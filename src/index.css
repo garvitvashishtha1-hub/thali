@@ -658,3 +658,56 @@ body, .card, .chip, .search, .grid input, .grid select, .more, .install,
 }
 .ghost-btn:hover { border-color: var(--leaf); }
 .ghost-btn:active { transform: scale(0.95); }
+
+/* ---------- Account and sync ---------- */
+.google-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 11px 18px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  border-radius: 14px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.google-btn:hover { border-color: var(--leaf); }
+.google-btn:active { transform: scale(0.96); }
+.acct-row { display: flex; align-items: center; gap: 12px; margin-top: 6px; }
+.acct-row small { display: block; color: var(--mute); }
+.avatar { width: 40px; height: 40px; border-radius: 50%; }
+.linkish {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--prot);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.signin-link { margin-top: 14px; align-self: flex-start; color: var(--leaf); }
+.sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.5);
+  animation: fadeIn 0.3s ease both;
+}
+.sheet-card {
+  width: 100%;
+  max-width: 480px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 20px 20px calc(20px + env(safe-area-inset-bottom, 0px));
+  background: var(--card);
+  border-radius: 20px 20px 0 0;
+}
+.sheet-card h2 { margin: 0; font-size: 1.2rem; }
+.sheet-card .hint, .sheet-card .note { margin: 0; }

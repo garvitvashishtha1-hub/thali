@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef } from "react";
 import { foods, categories } from "./foods";
+import { onAuthStateChanged, signInWithPopup, signInWithRedirect, signOut } from "firebase/auth";
+import { doc, getDoc, setDoc, deleteDoc } from "firebase/firestore";
+import { auth, googleProvider, db } from "./firebase";
 
 const MEALS = ["Breakfast", "Lunch", "Snack", "Dinner"];
 const EMPTY_DRAFT = { name: "", serving: "1 katori", kcal: "", protein: "", carbs: "", fat: "" };
@@ -128,13 +131,56 @@ function applyBackup(b) {
   }
 }
 
+const SYNC_TEXT = {
+  off: "",
+  syncing: "Syncing...",
+  saved: "Saved to your account.",
+  offline: "Offline. Your changes will sync when you are back online.",
+  error: "Could not sync. Tap Sync now to try again.",
+  choose: "Waiting for your choice.",
+};
+
+const hasData = (d) =>
+  Object.keys(d.history || {}).length > 0 ||
+  (d.custom || []).length > 0 ||
+  ((d.log && d.log.items) || []).length > 0;
+
+function summarize(d) {
+  const days = Object.keys(d.history || {}).length;
+  const n = (d.custom || []).length;
+  return `${days} ${days === 1 ? "day" : "days"} of history, ${n} custom ${n === 1 ? "food" : "foods"}`;
+}
+
+function mergeData(local, cloud, cloudNewer) {
+  const history = { ...(cloud.history || {}) };
+  for (const [k, v] of Object.entries(local.history || {})) {
+    if (!history[k] || v.protein >= history[k].protein) history[k] = v;
+  }
+  const have = new Set((local.custom || []).map((f) => f.name.toLowerCase()));
+  const custom = [
+    ...(local.custom || []),
+    ...(cloud.custom || []).filter((f) => !have.has(f.name.toLowerCase())),
+  ];
+  const profile = cloudNewer && cloud.profile ? cloud.profile : local.profile || cloud.profile;
+  const cl = cloud.log && cloud.log.day === today() ? cloud.log.items : null;
+  const ll = local.log && local.log.day === today() ? local.log.items : null;
+  const items = cloudNewer ? cl || ll || [] : ll || cl || [];
+  return { profile, history, custom, log: { day: today(), items } };
+}
+
+async function pushCloud(uid, data) {
+  const now = Date.now();
+  await setDoc(doc(db, "users", uid), { payload: JSON.stringify(data), updatedAt: now });
+  save("thali-sync-at", now);
+}
+
 const GOALS = [
   ["lose", "Lose fat", "A small calorie deficit with high protein"],
   ["maintain", "Stay healthy", "Balanced calories and steady protein"],
   ["build", "Build muscle", "Extra calories and the most protein"],
 ];
 
-function Welcome({ initial, onDone }) {
+function Welcome({ initial, onDone, onSignIn }) {
   const [step, setStep] = useState(0);
   const [name, setName] = useState(initial.name || "");
   const [weight, setWeight] = useState(initial.weight || 60);
@@ -168,6 +214,11 @@ function Welcome({ initial, onDone }) {
               <li>Targets made for your body</li>
               <li>Free, private and works offline</li>
             </ul>
+            {onSignIn && (
+              <button className="w-link signin-link" onClick={onSignIn}>
+                Already use Thali? Sign in with Google
+              </button>
+            )}
           </>
         )}
         {step === 1 && (
@@ -316,6 +367,13 @@ export default function App() {
   const [backupMsg, setBackupMsg] = useState("");
   const [lastBackup, setLastBackup] = useState(() => load("thali-last-backup", null));
   const fileRef = useRef(null);
+  const [user, setUser] = useState(null);
+  const [sync, setSync] = useState("off");
+  const [syncReady, setSyncReady] = useState(false);
+  const [conflict, setConflict] = useState(null);
+  const [authMsg, setAuthMsg] = useState("");
+  const [retry, setRetry] = useState(0);
+  const latest = useRef({});
   const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [formError, setFormError] = useState("");
   const [ready, setReady] = useState(false);
@@ -386,6 +444,125 @@ export default function App() {
   const isDark =
     theme === "dark" ||
     (theme === "auto" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+
+  useEffect(() => {
+    latest.current = { profile, history, custom, log: { day: today(), items: log } };
+  });
+
+  function applyData(d) {
+    const p = d.profile;
+    if (p && num(p.protein) && num(p.kcal) && num(p.weight)) setProfile(p);
+    setHistory(d.history || {});
+    setCustom(d.custom || []);
+    setLog(d.log && d.log.day === today() ? d.log.items : []);
+    setWelcomed(true);
+    save("thali-welcomed", true);
+  }
+
+  useEffect(() => {
+    return onAuthStateChanged(auth, async (u) => {
+      setUser(u);
+      if (!u) {
+        setSyncReady(false);
+        setSync("off");
+        return;
+      }
+      setSync("syncing");
+      try {
+        const snap = await getDoc(doc(db, "users", u.uid));
+        const local = latest.current;
+        if (snap.exists()) {
+          const { payload, updatedAt } = snap.data();
+          const cloud = JSON.parse(payload);
+          const cloudNewer = updatedAt > load("thali-sync-at", 0);
+          if (!hasData(local)) {
+            applyData(cloud);
+          } else if (load("thali-sync-uid", null) === u.uid) {
+            applyData(mergeData(local, cloud, cloudNewer));
+          } else {
+            setConflict({ cloud, cloudNewer, phone: summarize(local), account: summarize(cloud) });
+            setSync("choose");
+            return;
+          }
+        }
+        save("thali-sync-uid", u.uid);
+        setSyncReady(true);
+      } catch {
+        setSync(navigator.onLine ? "error" : "offline");
+      }
+    });
+  }, [retry]);
+
+  useEffect(() => {
+    const on = () => setRetry((r) => r + 1);
+    const off = () => setSync("offline");
+    window.addEventListener("online", on);
+    window.addEventListener("offline", off);
+    return () => {
+      window.removeEventListener("online", on);
+      window.removeEventListener("offline", off);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user || !syncReady) return;
+    setSync(navigator.onLine ? "syncing" : "offline");
+    const id = setTimeout(async () => {
+      try {
+        await pushCloud(user.uid, latest.current);
+        setSync("saved");
+      } catch {
+        setSync(navigator.onLine ? "error" : "offline");
+      }
+    }, 1500);
+    return () => clearTimeout(id);
+  }, [user, syncReady, profile, history, custom, log]);
+
+  function resolveConflict(mode) {
+    if (!conflict || !user) return;
+    if (mode === "cloud") applyData(conflict.cloud);
+    if (mode === "merge") applyData(mergeData(latest.current, conflict.cloud, conflict.cloudNewer));
+    save("thali-sync-uid", user.uid);
+    setConflict(null);
+    setSyncReady(true);
+  }
+
+  async function signIn() {
+    setAuthMsg("");
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (e) {
+      const code = e && e.code;
+      if (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment") {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+        } catch {
+          setAuthMsg("Could not sign in. Please try again.");
+        }
+      } else if (code !== "auth/popup-closed-by-user" && code !== "auth/cancelled-popup-request") {
+        setAuthMsg("Could not sign in. Please try again.");
+      }
+    }
+  }
+
+  async function doSignOut() {
+    await signOut(auth);
+    setAuthMsg("Signed out. Your data stays on this phone.");
+  }
+
+  async function deleteCloud() {
+    if (!user) return;
+    if (!window.confirm("Delete your data from your account? Your data on this phone stays.")) return;
+    try {
+      setSyncReady(false);
+      await deleteDoc(doc(db, "users", user.uid));
+      save("thali-sync-uid", null);
+      await signOut(auth);
+      setAuthMsg("Your account data was deleted and you are signed out.");
+    } catch {
+      setAuthMsg("Could not delete your account data. Please try again.");
+    }
+  }
 
   async function downloadBackup() {
     const payload = JSON.stringify(collectBackup(), null, 2);
@@ -557,6 +734,7 @@ export default function App() {
     return (
       <Welcome
         initial={profile}
+        onSignIn={signIn}
         onDone={(p) => {
           setProfile(p);
           setWelcomed(true);
@@ -873,10 +1051,48 @@ export default function App() {
 
       <section className="card">
         <h2>Your data</h2>
-        <p className="hint">
-          Everything is stored on this phone only. Save a backup file to move to a new
-          phone or to recover your log.
-        </p>
+        <h3>Account</h3>
+        {user ? (
+          <div className="account">
+            <div className="acct-row">
+              {user.photoURL && (
+                <img className="avatar" src={user.photoURL} alt="" referrerPolicy="no-referrer" />
+              )}
+              <div>
+                <b>{user.displayName || "Signed in"}</b>
+                <small>{user.email}</small>
+              </div>
+            </div>
+            <p className="hint" aria-live="polite">{SYNC_TEXT[sync]}</p>
+            <div className="data-actions">
+              <button className="ghost-btn" onClick={() => setRetry((r) => r + 1)}>Sync now</button>
+              <button className="ghost-btn" onClick={doSignOut}>Sign out</button>
+            </div>
+            <p className="note">
+              Your food log, targets and custom foods are stored in your account only so they
+              can sync across your devices.{" "}
+              <button className="linkish" onClick={deleteCloud}>Delete my account data</button>
+            </p>
+          </div>
+        ) : (
+          <div className="account">
+            <p className="hint">
+              Sign in to keep your data safe and use Thali on more than one device. It is optional.
+            </p>
+            <button className="google-btn" onClick={signIn}>
+              <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+                <path fill="#FFC107" d="M43.611 20.083H42V20H24v8h11.303c-1.649 4.657-6.08 8-11.303 8-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z" />
+                <path fill="#FF3D00" d="M6.306 14.691l6.571 4.819C14.655 15.108 18.961 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z" />
+                <path fill="#4CAF50" d="M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238C29.211 35.091 26.715 36 24 36c-5.202 0-9.619-3.317-11.283-7.946l-6.522 5.025C9.505 39.556 16.227 44 24 44z" />
+                <path fill="#1976D2" d="M43.611 20.083H42V20H24v8h11.303c-.792 2.237-2.231 4.166-4.087 5.571l6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z" />
+              </svg>
+              Continue with Google
+            </button>
+          </div>
+        )}
+        {authMsg && <p className="w-warn" role="alert">{authMsg}</p>}
+        <h3>Backup file</h3>
+        <p className="hint">Save a copy of your data as a file, with or without an account.</p>
         <div className="data-actions">
           <button className="w-next" onClick={downloadBackup}>Save backup</button>
           <button className="ghost-btn" onClick={() => fileRef.current && fileRef.current.click()}>
@@ -891,6 +1107,19 @@ export default function App() {
               : "No backup yet.")}
         </p>
       </section>
+
+      {conflict && (
+        <div className="sheet" role="dialog" aria-modal="true" aria-label="Choose which data to keep">
+          <div className="sheet-card">
+            <h2>Data found in your account</h2>
+            <p className="hint">This phone and your account both have data. What would you like to keep?</p>
+            <p className="note">This phone: {conflict.phone}.<br />Your account: {conflict.account}.</p>
+            <button className="w-next" onClick={() => resolveConflict("merge")}>Merge both (recommended)</button>
+            <button className="ghost-btn" onClick={() => resolveConflict("cloud")}>Use my account's data</button>
+            <button className="ghost-btn" onClick={() => resolveConflict("phone")}>Keep this phone's data</button>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
